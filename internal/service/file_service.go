@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"devflow-backend/internal/database"
+	"devflow-backend/internal/git"
 	"devflow-backend/internal/kafka"
 	"devflow-backend/internal/models"
 	"devflow-backend/internal/repository"
@@ -19,6 +20,24 @@ import (
 	"github.com/gabriel-vasile/mimetype"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+// diffStats computes the number of added and deleted lines between oldText and
+// newText using the same Myers-diff engine used by GetPRDiff.  For brand-new
+// files pass oldText = "".
+func diffStats(oldText, newText string) (adds, dels int) {
+	hunks := git.ComputeDiff(oldText, newText, 0)
+	for _, h := range hunks {
+		for _, l := range h.Lines {
+			switch l.Type {
+			case models.DiffAddition:
+				adds++
+			case models.DiffDeletion:
+				dels++
+			}
+		}
+	}
+	return
+}
 
 var ErrFileNotFound = errors.New("file not found")
 
@@ -70,6 +89,10 @@ func UploadFile(ctx context.Context, ownerID bson.ObjectID, ownerName string, re
 	commitID := bson.NewObjectID()
 	shortHash := commitID.Hex()[:7]
 
+	// Fetch the previous version of this file (if any) to compute a real diff.
+	prevContent, _ := repository.GetFileContent(ctx, repo.ID, branch, req.Path)
+	uploadAdds, uploadDels := diffStats(prevContent, string(rawContent))
+
 	commit := &models.RepoCommit{
 		ID:         commitID,
 		RepoID:     repo.ID,
@@ -79,8 +102,8 @@ func UploadFile(ctx context.Context, ownerID bson.ObjectID, ownerName string, re
 		AuthorName: ownerName,
 		ShortHash:  shortHash,
 		FilePaths:  []string{req.Path},
-		Additions:  len(strings.Split(string(rawContent), "\n")),
-		Deletions:  0,
+		Additions:  uploadAdds,
+		Deletions:  uploadDels,
 	}
 	if err := repository.InsertCommit(ctx, commit); err != nil {
 		return nil, err
@@ -176,8 +199,11 @@ func EditFile(ctx context.Context, ownerID bson.ObjectID, ownerName string, repo
 	commitID := bson.NewObjectID()
 	shortHash := commitID.Hex()[:7]
 
-	// Count additions vs deletions vs old content
-	newLines := len(strings.Split(string(rawContent), "\n"))
+	// Fetch the previous version of this file to compute a real diff.
+	// EditFile always overwrites an existing file, but defensively handle
+	// the case where it may not exist yet (e.g. race or manual creation).
+	prevContent, _ := repository.GetFileContent(ctx, repo.ID, branch, req.Path)
+	editAdds, editDels := diffStats(prevContent, string(rawContent))
 
 	commit := &models.RepoCommit{
 		ID:         commitID,
@@ -188,8 +214,8 @@ func EditFile(ctx context.Context, ownerID bson.ObjectID, ownerName string, repo
 		AuthorName: ownerName,
 		ShortHash:  shortHash,
 		FilePaths:  []string{req.Path},
-		Additions:  newLines,
-		Deletions:  0,
+		Additions:  editAdds,
+		Deletions:  editDels,
 	}
 	if err := repository.InsertCommit(ctx, commit); err != nil {
 		return nil, err

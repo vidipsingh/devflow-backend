@@ -50,7 +50,6 @@ func NewRouter() *gin.Engine {
 		public := v1.Group("/public")
 		{
 			public.GET("/stats", handlers.GetPlatformStats)
-			public.GET("/pricing", handlers.GetPricingPlans)
 			public.GET("/repos", handlers.ListPublicRepositories)
 		}
 
@@ -164,6 +163,7 @@ func NewRouter() *gin.Engine {
 					prs.GET("", handlers.ListPRs)
 					prs.POST("", handlers.CreatePR)
 					prs.GET("/:number", handlers.GetPR)
+					prs.GET("/:number/commits", handlers.GetPRCommits)
 					prs.GET("/:number/diff", handlers.GetPRDiff)
 					prs.GET("/:number/inline-comments", handlers.GetPRInlineComments)
 					prs.POST("/:number/inline-comments/resolve", handlers.ResolveInlineThread)
@@ -173,7 +173,6 @@ func NewRouter() *gin.Engine {
 					prs.POST("/:number/comments", handlers.AddPRComment)
 					prs.PATCH("/:number/comments/:commentId", handlers.UpdatePRComment)
 					prs.DELETE("/:number/comments/:commentId", handlers.DeletePRComment)
-					prs.POST("/:number/ai-review", handlers.TriggerAIReview)
 				}
 
 				// Pair Programming Sessions
@@ -195,31 +194,19 @@ func NewRouter() *gin.Engine {
 					pr.POST("/review-sessions/:sessionId/end", reviewHandler.EndReviewSession)
 				}
 
-				// Payments
-				payments := protected.Group("/payments")
-				{
-					payments.POST("/orders", handlers.CreatePaymentOrder)
-					payments.POST("/verify", handlers.VerifyPayment)
-					payments.GET("/history", handlers.GetPaymentHistory)
-				}
-
 				// Marketplace
-				mp := protected.Group("/marketplace")
-				{
-					mp.GET("/my-snippets", handlers.GetMySnippets)
-					mp.GET("/purchases", handlers.GetMyPurchases)
-
-					mp.POST("/snippets", handlers.CreateSnippet)
-					mp.PATCH("/snippets/:snippetId", handlers.UpdateSnippet)
-					mp.DELETE("/snippets/:snippetId", handlers.DeleteSnippet)
-					mp.PATCH("/snippets/:snippetId/publish", handlers.PublishSnippet)
-					mp.GET("/snippets/:snippetId/download", handlers.DownloadSnippet)
-
-					mp.POST("/snippets/:snippetId/purchase/order", handlers.CreatePurchaseOrder)
-					mp.POST("/snippets/:snippetId/purchase/verify", handlers.VerifyPurchase)
-
-					mp.POST("/snippets/:snippetId/reviews", handlers.CreateReview)
-				}
+					mp := protected.Group("/marketplace")
+					{
+						mp.GET("/my-snippets", handlers.GetMySnippets)
+	
+						mp.POST("/snippets", handlers.CreateSnippet)
+						mp.PATCH("/snippets/:snippetId", handlers.UpdateSnippet)
+						mp.DELETE("/snippets/:snippetId", handlers.DeleteSnippet)
+						mp.PATCH("/snippets/:snippetId/publish", handlers.PublishSnippet)
+						mp.GET("/snippets/:snippetId/download", handlers.DownloadSnippet)
+	
+						mp.POST("/snippets/:snippetId/reviews", handlers.CreateReview)
+					}
 
 				// Analytics
 				protected.GET("/analytics/overview", handlers.GetAnalyticsOverview)

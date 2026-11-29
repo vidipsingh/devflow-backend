@@ -2,6 +2,7 @@ package repository
 
 import (
     "context"
+    "encoding/json"
     "time"
 
     "devflow-backend/internal/database"
@@ -74,12 +75,26 @@ func InsertCommit(ctx context.Context, c *models.RepoCommit) error {
 }
 
 func FindAllFilesByBranch(ctx context.Context, repoID bson.ObjectID, branch string) ([]models.RepoFile, error) {
-    cur, err := database.Collection("repo_files").Find(ctx, bson.M{
-        "repoId": repoID, "branch": branch, "isDirectory": false,
-    })
-    if err != nil { return nil, err }
-    var files []models.RepoFile
-    return files, cur.All(ctx, &files)
+	cur, err := database.Collection("repo_files").Find(ctx, bson.M{
+		"repoId": repoID, "branch": branch, "isDirectory": false,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var files []models.RepoFile
+	return files, cur.All(ctx, &files)
+}
+
+// FindAllDirsByBranch returns all directory-entry rows for a repo+branch.
+func FindAllDirsByBranch(ctx context.Context, repoID bson.ObjectID, branch string) ([]models.RepoFile, error) {
+	cur, err := database.Collection("repo_files").Find(ctx, bson.M{
+		"repoId": repoID, "branch": branch, "isDirectory": true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var dirs []models.RepoFile
+	return dirs, cur.All(ctx, &dirs)
 }
 
 // FindCommitsByRepo returns recent commits for a repo/branch
@@ -105,9 +120,33 @@ func GetFileContent(ctx context.Context, repoID bson.ObjectID, branch, path stri
         return "", err
     }
 
-	raw, err := database.GridFSDownload(ctx, f.GridFSID)
+    raw, err := database.GridFSDownload(ctx, f.GridFSID)
     if err != nil {
         return "", err
     }
+    // Transparently unwrap legacy files stored as the HTTP success envelope.
+    raw = unwrapLegacyEnvelope(raw)
     return string(raw), nil
+}
+
+// unwrapLegacyEnvelope mirrors the same function in service/file_service.go.
+// Files that were accidentally stored as {"success":true,"data":{"content":"..."}}
+// are transparently unwrapped so callers always get raw source bytes.
+func unwrapLegacyEnvelope(raw []byte) []byte {
+    if len(raw) == 0 || raw[0] != '{' {
+        return raw
+    }
+    var envelope struct {
+        Success bool `json:"success"`
+        Data    *struct {
+            Content string `json:"content"`
+        } `json:"data"`
+    }
+    if err := json.Unmarshal(raw, &envelope); err != nil {
+        return raw
+    }
+    if !envelope.Success || envelope.Data == nil {
+        return raw
+    }
+    return []byte(envelope.Data.Content)
 }

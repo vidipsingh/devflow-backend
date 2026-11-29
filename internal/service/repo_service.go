@@ -294,9 +294,13 @@ func PinRepository(ctx context.Context, ownerID bson.ObjectID, slug string, pinn
 	if repo.OwnerID != ownerID {
 		return nil, ErrRepoForbidden
 	}
-	if err := repository.UpdateRepo(ctx, repo.ID, bson.M{"isPinned": pinned}); err != nil {
+	if err := repository.UpdateRepo(ctx, repo.ID, bson.M{"isPinned": pinned, "updatedAt": time.Now()}); err != nil {
 		return nil, err
 	}
+	// Bust both the per-repo detail cache and the owner list cache so the
+	// updated isPinned value is immediately visible after a page refresh.
+	database.RedisDel(ctx, fmt.Sprintf("repo:%s:%s", ownerID.Hex(), slug))
+	database.RedisDelPattern(ctx, fmt.Sprintf("repos:%s:*", ownerID.Hex()))
 	return repository.FindRepoByOwnerAndSlug(ctx, ownerID, slug)
 }
 

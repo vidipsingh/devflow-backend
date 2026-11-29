@@ -254,6 +254,7 @@ func AddPRComment(c *gin.Context) {
 	repo, _ := service.GetPR(c.Request.Context(), ownerID, c.Param("name"), num)
 	if repo == nil {
 		response.NotFound(c, "pull request not found")
+		return
 	}
 
 	comment := models.PRComment{
@@ -321,6 +322,25 @@ func DeletePRComment(c *gin.Context) {
 		return
 	}
 	response.OK(c, gin.H{"message": "comment deleted"})
+}
+
+// GET /repositories/:name/pulls/:number/commits
+func GetPRCommits(c *gin.Context) {
+	ownerID, ok := mustOwnerID(c)
+	if !ok {
+		return
+	}
+	num, _ := strconv.Atoi(c.Param("number"))
+	commits, err := service.GetPRCommits(c.Request.Context(), ownerID, c.Param("name"), num)
+	if errors.Is(err, service.ErrRepoNotFound) || errors.Is(err, service.ErrPRNotFound) {
+		response.NotFound(c, "pull request not found")
+		return
+	}
+	if err != nil {
+		response.InternalError(c, err.Error())
+		return
+	}
+	response.OK(c, gin.H{"commits": commits, "total": len(commits)})
 }
 
 // GET /repositories/:name/pulls/:number/diff

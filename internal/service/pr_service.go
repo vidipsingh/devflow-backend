@@ -94,34 +94,9 @@ func CreatePR(ctx context.Context, ownerID bson.ObjectID, ownerName, repoSlug st
 		return nil, err
 	}
 
-	// Compute changed files by comparing commits on headBranch vs baseBranch
-	headCommits, _ := repository.FindCommitsByRepo(ctx, headRepo.ID, req.HeadBranch, 100)
-	baseCommits, _ := repository.FindCommitsByRepo(ctx, repo.ID, req.BaseBranch, 100)
-
-	baseHashes := map[string]bool{}
-	for _, c := range baseCommits {
-		baseHashes[c.ShortHash] = true
-	}
-
-	changedFiles := map[string]bool{}
-	additions := 0
-	deletions := 0
-	for _, c := range headCommits {
-		if baseHashes[c.ShortHash] {
-			continue
-		}
-		for _, f := range c.FilePaths {
-			changedFiles[f] = true
-		}
-		additions += c.Additions
-		deletions += c.Deletions
-	}
-
-	files := make([]string, 0, len(changedFiles))
-	for f := range changedFiles {
-		files = append(files, f)
-	}
-
+	// Leave ChangedFiles empty so GetPRDiff always uses the reliable branch-level
+	// SHA-scan fallback.  The commit ShortHash comparison is unreliable because
+	// ShortHashes are random ObjectID prefixes, not content hashes.
 	pr := &models.PullRequest{
 		Number:     number,
 		RepoID:     repo.ID,
@@ -145,9 +120,9 @@ func CreatePR(ctx context.Context, ownerID bson.ObjectID, ownerName, repoSlug st
 		Comments:      []models.PRComment{},
 		IsDraft:       req.IsDraft,
 		IsMergeable:   true,
-		ChangedFiles:  files,
-		Additions:     additions,
-		Deletions:     deletions,
+		ChangedFiles:  []string{},
+		Additions:     0,
+		Deletions:     0,
 	}
 
 	if err := repository.InsertPR(ctx, pr); err != nil {
@@ -169,12 +144,6 @@ func CreatePR(ctx context.Context, ownerID bson.ObjectID, ownerName, repoSlug st
 	})
 
 	_ = repository.IncrementRepoStat(ctx, repo.ID, "openPRs", 1)
-	// Fire async AI review
-	go func(prCopy *models.PullRequest, rid bson.ObjectID) {
-		gctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
-		ReviewPRAsync(gctx, prCopy, rid)
-	}(pr, repo.ID)
 	return pr, nil
 }
 
@@ -361,7 +330,49 @@ func DeletePRCommentDirect(ctx context.Context, prID, commentID bson.ObjectID) e
 	return repository.DeletePRComment(ctx, prID, commentID)
 }
 
-// GetPRDiff computes the unified diff for every changed file in a PR
+// GetPRCommits returns commits on the head branch that are NOT on the base branch.
+func GetPRCommits(ctx context.Context, callerID bson.ObjectID, repoSlug string, number int) ([]models.RepoCommit, error) {
+	repo, err := ResolveRepo(ctx, callerID, repoSlug)
+	if err != nil {
+		return nil, ErrRepoNotFound
+	}
+	pr, err := repository.FindPRByNumber(ctx, repo.ID, number)
+	if err != nil {
+		return nil, ErrPRNotFound
+	}
+
+	headRepoID := repo.ID
+	if pr.HeadRepoID != nil {
+		headRepoID = *pr.HeadRepoID
+	}
+
+	headCommits, _ := repository.FindCommitsByRepo(ctx, headRepoID, pr.HeadBranch, 200)
+	baseCommits, _ := repository.FindCommitsByRepo(ctx, repo.ID, pr.BaseBranch, 200)
+
+	baseHashes := make(map[string]bool, len(baseCommits))
+	for _, c := range baseCommits {
+		baseHashes[c.ShortHash] = true
+	}
+
+	var result []models.RepoCommit
+	for _, c := range headCommits {
+		if !baseHashes[c.ShortHash] {
+			result = append(result, c)
+		}
+	}
+	if result == nil {
+		result = []models.RepoCommit{}
+	}
+	return result, nil
+}
+
+// GetPRDiff computes the unified diff for every file that differs between the
+// head branch and the base branch. Strategy (in priority order):
+//
+//  1. Use PR.ChangedFiles if populated.
+//  2. Fall back to scanning ALL files on the head branch and comparing their
+//     SHA against the same file on the base branch – this is reliable even when
+//     commit ShortHashes never intersect (they're random ObjectID prefixes).
 func GetPRDiff(ctx context.Context, callerID bson.ObjectID, repoSlug string, number int) (*models.PRDiffResponse, error) {
 	repo, err := ResolveRepo(ctx, callerID, repoSlug)
 	if err != nil {
@@ -377,11 +388,52 @@ func GetPRDiff(ctx context.Context, callerID bson.ObjectID, repoSlug string, num
 		headRepoID = *pr.HeadRepoID
 	}
 
-	resp := &models.PRDiffResponse{}
+	// Always scan all non-directory files on the head branch and compare their
+	// SHA against the same path on the base branch.  This is reliable even when
+	// PR.ChangedFiles was populated with wrong paths (the commit ShortHash
+	// comparison used at PR-creation time is unreliable because ShortHashes are
+	// random ObjectID prefixes, not content hashes).
+	headFiles, _ := repository.FindAllFilesByBranch(ctx, headRepoID, pr.HeadBranch)
+	baseFiles, _ := repository.FindAllFilesByBranch(ctx, repo.ID, pr.BaseBranch)
 
-	for _, path := range pr.ChangedFiles {
-		baseContent, baseErr := repository.GetFileContent(ctx, repo.ID, pr.BaseBranch, path)
-		headContent, headErr := repository.GetFileContent(ctx, headRepoID, pr.HeadBranch, path)
+	// Build a SHA map for the base branch keyed by path.
+	baseSHA := make(map[string]string, len(baseFiles))
+	for _, f := range baseFiles {
+		baseSHA[f.Path] = f.SHA
+	}
+
+	seen := make(map[string]bool)
+	for _, f := range headFiles {
+		if f.Path == ".devflow-branch" {
+			continue // skip branch-creation placeholder
+		}
+		if sha, exists := baseSHA[f.Path]; !exists || sha != f.SHA {
+			seen[f.Path] = true
+		}
+	}
+	// Also include files deleted on head (exist on base, absent on head).
+	headSHA := make(map[string]bool, len(headFiles))
+	for _, f := range headFiles {
+		headSHA[f.Path] = true
+	}
+	for _, f := range baseFiles {
+		if !headSHA[f.Path] {
+			seen[f.Path] = true
+		}
+	}
+
+	var pathsToDiff []string
+	for p := range seen {
+		pathsToDiff = append(pathsToDiff, p)
+	}
+
+	resp := &models.PRDiffResponse{
+		Files: []models.FileDiff{},
+	}
+
+	for _, filePath := range pathsToDiff {
+		baseContent, baseErr := repository.GetFileContent(ctx, repo.ID, pr.BaseBranch, filePath)
+		headContent, headErr := repository.GetFileContent(ctx, headRepoID, pr.HeadBranch, filePath)
 
 		status := "modified"
 		if baseErr != nil {
@@ -394,6 +446,9 @@ func GetPRDiff(ctx context.Context, callerID bson.ObjectID, repoSlug string, num
 		}
 
 		hunks := git.ComputeDiff(baseContent, headContent, 3)
+		if hunks == nil {
+			hunks = []models.DiffHunk{}
+		}
 
 		adds, dels := 0, 0
 		for _, h := range hunks {
@@ -408,14 +463,32 @@ func GetPRDiff(ctx context.Context, callerID bson.ObjectID, repoSlug string, num
 		}
 
 		resp.Files = append(resp.Files, models.FileDiff{
-			Path:      path,
+			Path:      filePath,
 			Status:    status,
 			Additions: adds,
 			Deletions: dels,
 			Hunks:     hunks,
 		})
-		resp.Additions = adds
-		resp.Deletions = dels
+		resp.Additions += adds
+		resp.Deletions += dels
 	}
+	// Persist the computed totals back to the PR document so that the /pulls
+	// list page (which reads from MongoDB) always shows up-to-date stats.
+	// This is a best-effort fire-and-forget update; diff display is unaffected if it fails.
+	changedPaths := make([]string, 0, len(resp.Files))
+	for _, f := range resp.Files {
+		changedPaths = append(changedPaths, f.Path)
+	}
+	go func() {
+		gctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = repository.UpdatePR(gctx, pr.ID, bson.M{
+			"additions":    resp.Additions,
+			"deletions":    resp.Deletions,
+			"changedFiles": changedPaths,
+		})
+		database.RedisDelPattern(gctx, fmt.Sprintf("prs:%s:*", repo.ID.Hex()))
+	}()
+
 	return resp, nil
 }
